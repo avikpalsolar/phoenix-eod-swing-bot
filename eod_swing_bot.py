@@ -324,7 +324,7 @@ def fetch_fno_eod_sr_and_iv(df: pd.DataFrame, latest_dt: str):
     return pd.DataFrame(above_res), pd.DataFrame(below_sup), iv_crush_df
 
 # ==============================================================================
-# ৩. SCREENERS (SWING & FUNDAMENTAL INVESTING) + EOD REPORT
+# ৩. SCREENERS (FRESH SWING CROSSOVER & FUNDAMENTAL INVESTING) + EOD REPORT
 # ==============================================================================
 def get_screened_lists():
     if not os.path.exists(DB_FILE):
@@ -350,16 +350,28 @@ def get_screened_lists():
     avg_l = (-delta.clip(upper=0)).groupby(df['symbol']).transform(lambda x: x.ewm(alpha=1/14, min_periods=14, adjust=False).mean())
     df['rsi_14'] = round(100 - (100 / (1 + (avg_g / avg_l.replace(0, np.nan)))), 2)
 
-    latest_dt = df['trade_date'].max()
+    all_dates = sorted(df['trade_date'].unique())
+    latest_dt = all_dates[-1]
+    prev_dt = all_dates[-2] if len(all_dates) >= 2 else None
     day_df = df[df['trade_date'] == latest_dt].copy()
 
     swing_calc = compute_swing_metrics(df)
-    swing_today = swing_calc[swing_calc['trade_date'] == latest_dt]
-    screened_swing = swing_today[
-        (swing_today['RS_MKT'] > 0) & (swing_today['RS_SEC'] > 0) &
-        (swing_today['rsi_14'] >= 60) &
-        (swing_today['close_price'] >= 50)
-    ].sort_values(by=['RS_SEC', 'deliv_per'], ascending=[False, False]).head(15)
+    swing_calc['is_match'] = (
+        (swing_calc['RS_MKT'] > 0) &
+        (swing_calc['RS_SEC'] > 0) &
+        (swing_calc['rsi_14'] >= 60) &
+        (swing_calc['close_price'] >= 50)
+    )
+
+    swing_today = swing_calc[swing_calc['trade_date'] == latest_dt].copy()
+    if prev_dt:
+        prev_matched_syms = set(swing_calc[(swing_calc['trade_date'] == prev_dt) & (swing_calc['is_match'])]['symbol'])
+        # শুধুমাত্র যেগুলো গতকাল ম্যাচ ছিল না, আজকেই নতুন ম্যাচ করেছে (Fresh Breakout)
+        screened_swing = swing_today[swing_today['is_match'] & (~swing_today['symbol'].isin(prev_matched_syms))]
+    else:
+        screened_swing = swing_today[swing_today['is_match']]
+
+    screened_swing = screened_swing.sort_values(by=['RS_SEC', 'deliv_per'], ascending=[False, False]).head(15)
 
     screened_invest = pd.DataFrame()
     if os.path.exists(FUND_DB_FILE):
@@ -385,15 +397,15 @@ def run_nightly_eod_report():
     sectors = get_sector_ranking()
 
     fb_eod = (
-        f"• *Swing Cash Picks ({len(swing_df)}):* {', '.join(swing_df['symbol'].head(8).tolist())}\n"
-        f"• *Investing Picks ({len(invest_df)}):* {', '.join(invest_df['symbol'].head(8).tolist())}\n"
+        f"• *Fresh Swing Picks ({len(swing_df)}):* {', '.join(swing_df['symbol'].head(8).tolist()) if not swing_df.empty else 'None'}\n"
+        f"• *Investing Picks ({len(invest_df)}):* {', '.join(invest_df['symbol'].head(8).tolist()) if not invest_df.empty else 'None'}\n"
         f"• *IV Crush Candidates:* {', '.join(iv_crush['symbol'].head(6).tolist()) if not iv_crush.empty else 'None'}"
     )
 
     prompt = f"""
     You are Phoenix Swing, Fundamental Investing & F&O EOD Research Analyst. Date: {latest_dt}.
     1. SECTORS: Best={json.dumps(sectors['best'])} | Worst={json.dumps(sectors['worst'])}
-    2. SWING CASH (RS_MKT>0, RS_SEC>0, RSI>=60):
+    2. FRESH SWING BREAKOUTS TODAY ONLY (Newly crossed RS_MKT>0, RS_SEC>0, RSI>=60 today):
     {swing_df[['symbol', 'close_price', 'RS_MKT', 'RS_SEC', 'rsi_14', 'deliv_per']].to_csv(index=False) if not swing_df.empty else "None"}
     3. FUNDAMENTAL INVESTING (PE Re-Rating + QoQ EPS Growth + Promoter/FII Buying):
     {invest_df[['symbol', 'close_price', 'Current_PE', 'Historical_PE_5Y', 'Promoter_Chg_%', 'FII_Chg_%', 'deliv_per']].to_csv(index=False) if not invest_df.empty else "None"}
@@ -446,7 +458,7 @@ def process_telegram_questions():
                 df, latest_dt, swing_df, invest_df = res
                 context_payload["latest_date"] = latest_dt
                 context_payload["top_investing_stocks"] = invest_df.to_dict(orient="records") if not invest_df.empty else []
-                context_payload["top_swing_stocks"] = swing_df.to_dict(orient="records") if not swing_df.empty else []
+                context_payload["fresh_swing_stocks_today"] = swing_df.to_dict(orient="records") if not swing_df.empty else []
 
                 all_syms = set(df['symbol'].unique())
                 matched = [w for w in q_upper.replace("?", "").replace(",", " ").split() if w in all_syms]
