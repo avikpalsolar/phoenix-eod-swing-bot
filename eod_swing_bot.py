@@ -30,7 +30,6 @@ HF_DATASET_REPO = "avik1289/phoenix-market-data"
 DB_FILE = "market_research.db"
 FUND_DB_FILE = "fundamental_master.csv"
 EOD_STATE_FILE = "eod_bot_state.json"
-EOD_HISTORY_CSV = "phoenix_eod_30d_history.csv"
 
 NSE_SECTOR_TICKERS = {
     "NIFTY_BANK": "^NSEBANK", "NIFTY_IT": "^CNXIT", "NIFTY_AUTO": "^CNXAUTO",
@@ -62,7 +61,7 @@ SECTOR_INDEX_MAP = {
 def sync_from_hf():
     if not HF_TOKEN:
         return
-    for fname in [DB_FILE, EOD_STATE_FILE, FUND_DB_FILE, EOD_HISTORY_CSV]:
+    for fname in [DB_FILE, EOD_STATE_FILE, FUND_DB_FILE]:
         try:
             hf_hub_download(
                 repo_id=HF_DATASET_REPO, filename=fname, repo_type="dataset",
@@ -76,7 +75,7 @@ def sync_to_hf(files=None):
     if not HF_TOKEN:
         return
     if files is None:
-        files = [DB_FILE, EOD_STATE_FILE, EOD_HISTORY_CSV]
+        files = [DB_FILE, EOD_STATE_FILE]
     api = HfApi(token=HF_TOKEN)
     for fname in files:
         if os.path.exists(fname):
@@ -100,22 +99,6 @@ def send_telegram(msg: str, chat_id: str = TELEGRAM_CHAT_ID):
             print("TG Status:", r.status_code)
         except Exception as e:
             print(f"Telegram Error: {e}")
-
-def send_telegram_document(file_path: str, caption: str = "", chat_id: str = TELEGRAM_CHAT_ID):
-    if not TELEGRAM_BOT_TOKEN or not os.path.exists(file_path):
-        return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
-    try:
-        with open(file_path, "rb") as f:
-            r = requests.post(
-                url,
-                data={"chat_id": chat_id, "caption": caption[:1000]},
-                files={"document": (os.path.basename(file_path), f)},
-                timeout=30
-            )
-        print("TG Document Status:", r.status_code)
-    except Exception as e:
-        print(f"Telegram Document Error: {e}")
 
 def get_gemini_response(prompt: str, fallback_text: str = "") -> str:
     client = genai.Client(api_key=GEMINI_API_KEY)
@@ -242,7 +225,7 @@ def update_weekly_fundamentals():
     )
 
 # ==============================================================================
-# ২. Swing RS & Sector Ranking & F&O Option S/R + Long/Short Buildup (Price >3%, OI >5%)
+# ২. Swing RS & Sector Ranking & F&O Option S/R
 # ==============================================================================
 def get_sector_ranking() -> dict:
     stats = []
@@ -298,62 +281,12 @@ def fetch_fno_eod_sr_and_iv(df: pd.DataFrame, latest_dt: str):
     url = f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{ymd}_F_0000.csv.zip"
     fno_syms = set()
     above_res, below_sup = [], []
-    long_buildup, short_buildup = [], []
 
     try:
         r = requests.get(url, headers=headers, timeout=15)
         if r.status_code == 200:
             with zipfile.ZipFile(io.BytesIO(r.content)) as z:
                 fo_df = pd.read_csv(z.open(z.namelist()[0]))
-
-            # ১. স্টক ফিউচার্স (STF) থেকে Long Buildup (Price > +3% & OI > +5%) এবং Short Buildup (Price < -3% & OI > +5%)
-            stf = fo_df[fo_df['FinInstrmTp'] == 'STF'].copy()
-            if not stf.empty:
-                stf['XpryDt_dt'] = pd.to_datetime(stf['XpryDt'], errors='coerce')
-                stf = stf.sort_values('XpryDt_dt')
-
-                # সব এক্সপায়ারির সম্মিলিত OI এবং OI পরিবর্তন
-                oi_agg = stf.groupby('TckrSymb', as_index=False).agg(
-                    tot_oi=('OpnIntrst', 'sum'),
-                    chg_oi=('ChngInOpnIntrst', 'sum')
-                )
-                oi_agg['prev_oi'] = oi_agg['tot_oi'] - oi_agg['chg_oi']
-                oi_agg['oi_chg_pct'] = np.where(
-                    oi_agg['prev_oi'] > 0,
-                    (oi_agg['chg_oi'] / oi_agg['prev_oi']) * 100.0,
-                    0.0
-                )
-
-                # Near-month ফিউচারের প্রাইস পরিবর্তন (%)
-                near_fut = stf.drop_duplicates(subset=['TckrSymb'], keep='first').copy()
-                near_fut['price_chg_pct'] = np.where(
-                    near_fut['PrvsClsgPric'] > 0,
-                    ((near_fut['ClsPric'] - near_fut['PrvsClsgPric']) / near_fut['PrvsClsgPric']) * 100.0,
-                    0.0
-                )
-
-                fut_merged = near_fut[['TckrSymb', 'ClsPric', 'price_chg_pct']].merge(
-                    oi_agg[['TckrSymb', 'oi_chg_pct', 'chg_oi']], on='TckrSymb', how='inner'
-                )
-
-                for _, row in fut_merged.iterrows():
-                    sym = str(row['TckrSymb']).strip()
-                    p_chg = round(float(row['price_chg_pct']), 2)
-                    o_chg = round(float(row['oi_chg_pct']), 2)
-                    cls_p = round(float(row['ClsPric']), 2)
-
-                    if p_chg > 3.0 and o_chg > 5.0:
-                        long_buildup.append({
-                            "symbol": sym, "close": cls_p,
-                            "price_chg_%": p_chg, "oi_chg_%": o_chg
-                        })
-                    elif p_chg < -3.0 and o_chg > 5.0:
-                        short_buildup.append({
-                            "symbol": sym, "close": cls_p,
-                            "price_chg_%": p_chg, "oi_chg_%": o_chg
-                        })
-
-            # ২. স্টক অপশন (STO) থেকে Max Call OI ও Max Put OI ব্রেকআউট
             sto = fo_df[fo_df['FinInstrmTp'] == 'STO'].copy()
             fno_syms = set(sto['TckrSymb'].unique())
             ce_grp = sto[sto['OptnTp'] == 'CE'].groupby(['TckrSymb', 'StrkPric'], as_index=False)['OpnIntrst'].sum()
@@ -371,8 +304,8 @@ def fetch_fno_eod_sr_and_iv(df: pd.DataFrame, latest_dt: str):
                         above_res.append({"symbol": sym, "close": spot, "Max_Call_OI": ce_stk})
                     elif spot < pe_stk:
                         below_sup.append({"symbol": sym, "close": spot, "Max_Put_OI": pe_stk})
-    except Exception as e:
-        print(f"F&O Bhavcopy Parse Error: {e}")
+    except Exception:
+        pass
 
     iv_crush_df = pd.DataFrame()
     if fno_syms:
@@ -388,13 +321,10 @@ def fetch_fno_eod_sr_and_iv(df: pd.DataFrame, latest_dt: str):
         fno_today = fno_hist[fno_hist['trade_date'] == latest_dt]
         iv_crush_df = fno_today[(fno_today['IVR_%'] > 85) & (fno_today['IVP_%'] > 85) & (fno_today['IV_CHG'] < 0)].sort_values(by='IVP_%', ascending=False)
 
-    long_df = pd.DataFrame(long_buildup).sort_values(by='oi_chg_%', ascending=False) if long_buildup else pd.DataFrame()
-    short_df = pd.DataFrame(short_buildup).sort_values(by='oi_chg_%', ascending=False) if short_buildup else pd.DataFrame()
-
-    return pd.DataFrame(above_res), pd.DataFrame(below_sup), iv_crush_df, long_df, short_df
+    return pd.DataFrame(above_res), pd.DataFrame(below_sup), iv_crush_df
 
 # ==============================================================================
-# ৩. SCREENERS (FRESH SWING CROSSOVER & FUNDAMENTAL INVESTING) + 30D CSV LOG
+# ৩. SCREENERS (FRESH SWING CROSSOVER & FUNDAMENTAL INVESTING) + EOD REPORT
 # ==============================================================================
 def get_screened_lists():
     if not os.path.exists(DB_FILE):
@@ -456,132 +386,35 @@ def get_screened_lists():
 
     return df, latest_dt, screened_swing, screened_invest
 
-def append_to_30d_eod_csv(
-    latest_dt: str, swing_df: pd.DataFrame, invest_df: pd.DataFrame,
-    iv_crush: pd.DataFrame, above_res: pd.DataFrame, below_sup: pd.DataFrame,
-    long_df: pd.DataFrame, short_df: pd.DataFrame, sectors: dict
-) -> str:
-    """সব EOD ডেটা (F&O Long/Short Buildup সহ) গত ৩০ দিনের রেকর্ডসহ একটি CSV ফাইলে সংরক্ষণ করে"""
-    rows = []
-
-    if not long_df.empty:
-        for _, r in long_df.iterrows():
-            rows.append({
-                "Trade_Date": latest_dt, "Category": "FNO_LONG_BUILDUP", "Symbol": r["symbol"],
-                "Close": r["close"], "Deliv_%": "",
-                "Metric_1": f"Price_Chg:+{r['price_chg_%']}%",
-                "Metric_2": f"OI_Chg:+{r['oi_chg_%']}%",
-                "Metric_3": "Signal:Strong_Long_Buildup"
-            })
-
-    if not short_df.empty:
-        for _, r in short_df.iterrows():
-            rows.append({
-                "Trade_Date": latest_dt, "Category": "FNO_SHORT_BUILDUP", "Symbol": r["symbol"],
-                "Close": r["close"], "Deliv_%": "",
-                "Metric_1": f"Price_Chg:{r['price_chg_%']}%",
-                "Metric_2": f"OI_Chg:+{r['oi_chg_%']}%",
-                "Metric_3": "Signal:Strong_Short_Buildup"
-            })
-
-    if not swing_df.empty:
-        for _, r in swing_df.iterrows():
-            rows.append({
-                "Trade_Date": latest_dt, "Category": "SWING_FRESH", "Symbol": r["symbol"],
-                "Close": r["close_price"], "Deliv_%": r.get("deliv_per", ""),
-                "Metric_1": f"RS_MKT:{r['RS_MKT']}", "Metric_2": f"RS_SEC:{r['RS_SEC']}",
-                "Metric_3": f"RSI:{r['rsi_14']}"
-            })
-
-    if not invest_df.empty:
-        for _, r in invest_df.iterrows():
-            rows.append({
-                "Trade_Date": latest_dt, "Category": "INVESTING", "Symbol": r["symbol"],
-                "Close": r["close_price"], "Deliv_%": r.get("deliv_per", ""),
-                "Metric_1": f"PE:{r['Current_PE']}/{r['Historical_PE_5Y']}",
-                "Metric_2": f"Prom_Chg:{r.get('Promoter_Chg_%', 0)}%",
-                "Metric_3": f"FII_Chg:{r.get('FII_Chg_%', 0)}%"
-            })
-
-    if not iv_crush.empty:
-        for _, r in iv_crush.iterrows():
-            rows.append({
-                "Trade_Date": latest_dt, "Category": "IV_CRUSH", "Symbol": r["symbol"],
-                "Close": r["close_price"], "Deliv_%": r.get("deliv_per", ""),
-                "Metric_1": f"IV:{r['IV_%']}%", "Metric_2": f"IVR:{r['IVR_%']}%",
-                "Metric_3": f"IVP:{r['IVP_%']}%"
-            })
-
-    if not above_res.empty:
-        for _, r in above_res.head(10).iterrows():
-            rows.append({
-                "Trade_Date": latest_dt, "Category": "OI_BREAKOUT_CALL", "Symbol": r["symbol"],
-                "Close": r["close"], "Deliv_%": "",
-                "Metric_1": f"Max_Call_OI:{r['Max_Call_OI']}", "Metric_2": "", "Metric_3": ""
-            })
-
-    if not below_sup.empty:
-        for _, r in below_sup.head(10).iterrows():
-            rows.append({
-                "Trade_Date": latest_dt, "Category": "OI_BREAKOUT_PUT", "Symbol": r["symbol"],
-                "Close": r["close"], "Deliv_%": "",
-                "Metric_1": f"Max_Put_OI:{r['Max_Put_OI']}", "Metric_2": "", "Metric_3": ""
-            })
-
-    for s in sectors.get("best", []):
-        rows.append({
-            "Trade_Date": latest_dt, "Category": "SECTOR_TOP", "Symbol": s["sector"],
-            "Close": s["close"], "Deliv_%": "",
-            "Metric_1": f"Chg:{s['day_chg_%']}%", "Metric_2": "", "Metric_3": ""
-        })
-
-    for s in sectors.get("worst", []):
-        rows.append({
-            "Trade_Date": latest_dt, "Category": "SECTOR_WEAK", "Symbol": s["sector"],
-            "Close": s["close"], "Deliv_%": "",
-            "Metric_1": f"Chg:{s['day_chg_%']}%", "Metric_2": "", "Metric_3": ""
-        })
-
-    new_df = pd.DataFrame(rows)
-    if os.path.exists(EOD_HISTORY_CSV):
-        try:
-            old_df = pd.read_csv(EOD_HISTORY_CSV)
-            old_df = old_df[old_df["Trade_Date"] != latest_dt]
-            combined = pd.concat([old_df, new_df], ignore_index=True)
-        except Exception:
-            combined = new_df
-    else:
-        combined = new_df
-
-    # শুধুমাত্র বিগত ৩০ ট্রেডিং দিনের ডেটা রাখবে
-    if not combined.empty:
-        unique_dts = sorted(combined["Trade_Date"].astype(str).unique())
-        if len(unique_dts) > 30:
-            cutoff_dt = unique_dts[-30]
-            combined = combined[combined["Trade_Date"].astype(str) >= cutoff_dt]
-        combined = combined.sort_values(["Trade_Date", "Category", "Symbol"], ascending=[False, True, True])
-        combined.to_csv(EOD_HISTORY_CSV, index=False)
-
-    return EOD_HISTORY_CSV
-
 def run_nightly_eod_report():
     added = auto_sync_nse_db(days_back=5)
     res = get_screened_lists()
     if not res:
         return
     df, latest_dt, swing_df, invest_df = res
-    above_res, below_sup, iv_crush, long_df, short_df = fetch_fno_eod_sr_and_iv(df, latest_dt)
+    above_res, below_sup, iv_crush = fetch_fno_eod_sr_and_iv(df, latest_dt)
     sectors = get_sector_ranking()
 
-    csv_file = append_to_30d_eod_csv(
-        latest_dt, swing_df, invest_df, iv_crush, above_res, below_sup, long_df, short_df, sectors
+    fb_eod = (
+        f"• *Fresh Swing Picks ({len(swing_df)}):* {', '.join(swing_df['symbol'].head(8).tolist()) if not swing_df.empty else 'None'}\n"
+        f"• *Investing Picks ({len(invest_df)}):* {', '.join(invest_df['symbol'].head(8).tolist()) if not invest_df.empty else 'None'}\n"
+        f"• *IV Crush Candidates:* {', '.join(iv_crush['symbol'].head(6).tolist()) if not iv_crush.empty else 'None'}"
     )
-    caption = (
-        f"📊 Phoenix 30-Day EOD Master Sheet [{latest_dt}]\n"
-        f"📥 DB Sync: +{added}d | Long Buildup: {len(long_df)} | Short Buildup: {len(short_df)} | "
-        f"Fresh Swing: {len(swing_df)} | Investing: {len(invest_df)}"
-    )
-    send_telegram_document(csv_file, caption=caption)
+
+    prompt = f"""
+    You are Phoenix Swing, Fundamental Investing & F&O EOD Research Analyst. Date: {latest_dt}.
+    1. SECTORS: Best={json.dumps(sectors['best'])} | Worst={json.dumps(sectors['worst'])}
+    2. FRESH SWING BREAKOUTS TODAY ONLY (Newly crossed RS_MKT>0, RS_SEC>0, RSI>=60 today):
+    {swing_df[['symbol', 'close_price', 'RS_MKT', 'RS_SEC', 'rsi_14', 'deliv_per']].to_csv(index=False) if not swing_df.empty else "None"}
+    3. FUNDAMENTAL INVESTING (PE Re-Rating + QoQ EPS Growth + Promoter/FII Buying):
+    {invest_df[['symbol', 'close_price', 'Current_PE', 'Historical_PE_5Y', 'Promoter_Chg_%', 'FII_Chg_%', 'deliv_per']].to_csv(index=False) if not invest_df.empty else "None"}
+    4. IV CRUSH: {iv_crush[['symbol', 'close_price', 'IV_%', 'IVR_%', 'IVP_%']].to_csv(index=False) if not iv_crush.empty else "None"}
+    5. OPTION OI BREAKOUTS: Above Call OI={above_res.head(8).to_dict('records')} | Below Put OI={below_sup.head(8).to_dict('records')}
+
+    Write a crisp, actionable Nightly EOD Report in Bengali for Telegram.
+    """
+    report = get_gemini_response(prompt, fallback_text=fb_eod)
+    send_telegram(f"🌙 *Phoenix Nightly Swing & Investing EOD [{latest_dt}]*\n📥 DB Sync: +{added}d (200D Saved)\n\n{report}")
 
 # ==============================================================================
 # ৪. TELEGRAM Q&A HANDLER (SWING / INVESTING / SPECIFIC STOCK)
